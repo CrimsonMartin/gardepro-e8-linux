@@ -73,6 +73,13 @@ CAMERAS = [m.upper() for m in
            re.split(r"[\s,;]+", os.environ.get("GARDECAM_BLE_MAC", "").strip())
            if m]
 BLE_MAC = CAMERAS[0] if CAMERAS else ""
+# Cameras in the list that THIS machine does not visit (out of its range, on
+# another collector, lost). They stay in GARDECAM_BLE_MAC so every camera
+# keeps its cam<N>_ number on every machine; `sync` just steps over them
+# instead of spending three Bluetooth attempts on each and failing the pass.
+SKIP = {m.upper() for m in
+        re.split(r"[\s,;]+", os.environ.get("GARDECAM_SKIP_MAC", "").strip())
+        if m}
 NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 # Second writable characteristic on the camera's UART service. Writing the wake
 # command here as well as to NUS_RX is what actually brings the hotspot up.
@@ -131,6 +138,13 @@ KEEP_DAYS = int(os.environ.get("GARDECAM_KEEP_DAYS", "14") or 0)
 # (the default; the card is the camera owner's), PURGE_MAX bounds one pass.
 PURGE_KEEP = int(os.environ.get("GARDECAM_PURGE_KEEP", "0") or 0)
 PURGE_MAX = int(os.environ.get("GARDECAM_PURGE_MAX", "300") or 300)
+# Most clips to download from ONE camera in one pass; 0 = no limit. A camera
+# that joins with a full card (the E8 2.0 added 2026-12-11 arrived holding
+# 1404 clips, 13.9 GB) would otherwise hold the pass for hours: the service
+# timeout kills it, the cameras listed after it are never visited, and its
+# battery is spent keeping the hotspot up. With a limit the backlog drains a
+# slice per pass, oldest first.
+MAX_PER_PASS = int(os.environ.get("GARDECAM_MAX_PER_PASS", "0") or 0)
 
 
 def require_mac():
@@ -1084,6 +1098,10 @@ def cmd_sync(outdir=PHOTO_DIR, jobs=4):
     require_mac()
     failed = []
     for i, mac in enumerate(CAMERAS, 1):
+        if mac in SKIP:
+            print(f"--- camera {i}/{len(CAMERAS)}: {mac} skipped "
+                  "(GARDECAM_SKIP_MAC: not visited from this machine)")
+            continue
         select_camera(mac)
         if len(CAMERAS) > 1:
             print(f"--- camera {i}/{len(CAMERAS)}: {mac}")
@@ -1146,6 +1164,15 @@ def _sync_camera(outdir, jobs):
             return
         items = [it for it in items
                  if isinstance(it, dict) and it.get("id") is not None]
+        if MAX_PER_PASS and len(items) > MAX_PER_PASS:
+            # Oldest first, deliberately: list_new_files stops paging at the
+            # first page that is wholly synced, and the camera lists newest
+            # first - taking the newest slice would make the top page look
+            # done and strand everything below it on the card.
+            items.sort(key=lambda it: it["id"])
+            print(f"backlog: {len(items)} new file(s) on the card; taking the "
+                  f"oldest {MAX_PER_PASS} this pass, the rest on later passes")
+            items = items[:MAX_PER_PASS]
         total_mb = sum(i.get("size", 0) for i in items) / 1048576
         print(f"camera reports {len(items)} new of {listed} file(s), "
               f"{total_mb:.1f} MB; syncing to {outdir} with {jobs} worker(s)")
