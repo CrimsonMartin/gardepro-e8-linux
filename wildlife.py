@@ -498,8 +498,16 @@ def run_remote(args, mdir):
         ["rsync", "-a", "--info=stats1",
          os.path.join(HERE, "wildlife.py"), DOCKERFILE,
          f"{host}:{rdir}/"])
-    media = subprocess.run(
-        ["rsync", "-a", "--info=progress2", mdir + "/", f"{host}:{rdir}/media/"])
+    # The remote keeps its store under a size cap (prune.py there) and lists what it
+    # deleted in pruned.txt. Leave those clips out, or every pass would send them back.
+    with tempfile.NamedTemporaryFile() as skip:
+        if subprocess.run(["ssh", host, f"touch {rdir}/pruned.txt && cat {rdir}/pruned.txt"],
+                          stdout=skip).returncode:
+            raise SystemExit(f"cannot read the pruned list on {host}")
+        skip.flush()
+        media = subprocess.run(
+            ["rsync", "-a", "--info=progress2", "--exclude-from=" + skip.name,
+             mdir + "/", f"{host}:{rdir}/media/"])
     if push.returncode or media.returncode:
         raise SystemExit("rsync to remote failed")
 
